@@ -1,4 +1,4 @@
-# RFC-000X: Valkey Storage Backend (with and without Valkey Search)
+# RFC-000X: Valkey Storage Backend
 
 - Status: Draft
 - Author: @rlunar
@@ -9,18 +9,19 @@
 ## Summary
 
 This RFC proposes a Valkey storage backend for ExtendDB whose purpose is a DynamoDB-compatible API with
-sub-millisecond point-operation latency. The backend keeps all data, including the IAM catalog, in Valkey. It
-uses Valkey Functions (server-side Lua) so that every DynamoDB write, including its secondary-index, stream, TTL
-and idempotency side effects, is one atomic, one-round-trip call.
+sub-millisecond point-operation latency. The backend keeps all data, including the IAM catalog, in Valkey.
 
-The RFC defines two operating modes of one backend, selected at runtime by probing the server:
+The preferred implementation is **module-native**: one Valkey module, written in Rust, that links
+`extenddb_core` and holds all state, the catalog included, so every operation, conditional writes and
+transactions too, is one module command. It has been built and measured at equal durability against PostgreSQL
+and SQLite ("Preferred design: module-native", with the evidence in "Appendix A: module-native evidence"). Its
+main cost is reach: it runs on self-managed Valkey only.
 
-- **Core mode (no Valkey Search).** Only built-in Valkey data types (hashes, sorted sets, streams) and Functions.
-  This mode serves every operation in the "Supported Operations" list except `SearchVectors` and vector indexes.
-  It is the mode that carries the latency claim.
-- **Search mode (Valkey Search module loaded).** Everything in core mode, plus vector indexes and `SearchVectors`
-  backed by `FT.*` indexes. Search-backed secondary indexes are an experiment gated on benchmark results, not a
-  commitment.
+The alternative, kept in full in "Alternative design: Valkey Functions", uses Valkey Functions (server-side Lua)
+so that every DynamoDB write, including its secondary-index, stream, TTL and idempotency side effects, is one
+atomic call, with conditions read and evaluated in Rust first. It is the path for managed Valkey. It uses only
+built-in Valkey data types (hashes, sorted sets, streams) and Functions, and serves every operation in the
+"Supported Operations" list except `SearchVectors` and vector indexes.
 
 The RFC also specifies how to benchmark the backend against the PostgreSQL, SQLite, MongoDB and Cassandra
 backends, and sets a go/no-go gate: if the measured latency does not beat the existing backends by a clear
@@ -70,7 +71,73 @@ are proposed targets. Phase 0 exists to measure whether they are reachable befor
 The auth/authz cache (`docs/design/12-auth-authz-cache.md`) already removes catalog round trips from the
 steady-state data path, so the hot path is one storage call. That is what makes the target plausible.
 
-## Detailed design
+## Preferred design: module-native
+
+This RFC recommends module-native. The Functions design ("Alternative design: Valkey Functions") stays as the
+alternative for managed Valkey. Both were built and benchmarked in an independent evaluation. The design
+details, benchmark tables and evidence are in "Appendix A: module-native evidence".
+
+The code and raw results are in
+[madolson/valkey-extenddb-module at `8bacd4c`](https://github.com/madolson/valkey-extenddb-module/tree/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5).
+Paths cited here and in Appendix A are in that repository, under `results/options/module-native/` unless they
+start with `docs/` or `results/`. The option's own report is `docs/options/module-native.md`.
+
+### What it is
+
+One Valkey module (`xvddb`, Rust on valkeymodule-rs) holds every piece of ExtendDB state: items, LSIs and GSIs,
+stream shards and records, the TTL index, backups and snapshots, and the IAM catalog. The module links
+`extenddb-core`, so a write evaluates its condition and update expression and applies the result, with its
+index, stream, TTL and counter effects, in one module command. Every `DataEngine` call is one command.
+
+### Pros and Cons
+
+**Pros**
+
+- **One round trip for every operation.** Every `DataEngine` call is one module command
+  (`docs/options/module-native.md:94`). The Functions design needs 2 for conditional writes, `UpdateItem` and
+  `TransactWriteItems` ("Operations and round trips"), plus a striped lock and retry for contention.
+- **Faster than the Functions approach on 8 of 11 rows.** In a benchmark run on 2026-11-20, the module's
+  throughput knee (the highest rate that met the latency and error limits) was higher on 8 of 11 rows, equal on
+  2 and lower on 1 (Appendix A, "Against the Functions design"). The largest gaps are on hot-set transactions
+  (8400 against 487.5 under `always`, 9600 against 4800 under `everysec`), then pk-range (3000 against 1600).
+- **Faster than PostgreSQL at equal durability.** Its knee is above PostgreSQL's on every D0 workload and on 8
+  of 9 at D1 (Appendix A, "D0" and "D1").
+- **Better conformance.** The parity suite passed 1672, failed 241 and skipped 7, the same as SQLite. PostgreSQL
+  passed 1621 at the same ExtendDB commit (Appendix A, "Conformance, memory, crashes and stalls"). In an earlier
+  test run the Functions approach passed 1590, where PostgreSQL passed 1611 (`docs/SUMMARY.md:9,13`).
+- **Complete in one backend.** The catalog, backups with snapshots and exact vector search are built
+  (`docs/options/module-native.md:124-126`). The module serves `SearchVectors` with an exact scan. The Functions
+  design returns `Unsupported` for snapshots in Phase 1 and has no vector search.
+- **Less memory per item.** 1201 B per 1 KB item (`bench/d0-native/module-native/summary.md:9`), against 1,436
+  for the Functions approach in an earlier benchmark run (`docs/recommendation.md:90`). Both are at 100,000
+  items, in different runs.
+- **No long commands.** Jobs run as bounded steps. The longest command seen on 1M items was 7 ms (Appendix A,
+  "Conformance, memory, crashes and stalls").
+
+**Cons**
+
+- **Self-managed only.** ElastiCache and MemoryDB cannot load custom modules
+  (`docs/options/module-native.md:433`), which removes the managed path in Motivation. The Functions approach runs
+  on node-based ElastiCache; serverless lacks `fcall`, `function load` and `wait` (`docs/recommendation.md:92`).
+- **GetItem is not faster than the Functions approach.** Its knee in the 2026-11-20 run was 48000 against 60000.
+  Both stop on server CPU, a fresh-instance recheck reached 56000, and the cause of the gap was not measured.
+- **D1 is weaker.** gsi/query's knee is below PostgreSQL's (325 against 400), and its PutItem p50 at L2 is
+  higher (6095 against 2131 µs).
+- **G2 is not met** (Appendix A, "Against the gates").
+- **A module fault is a server fault.** Panics are caught. Aborts are not.
+- **Upgrades couple the module and the binary.** A wire-version range allows a rolling upgrade on paper; it was
+  not tested.
+- **Synchronous replication by `WAIT` needs its own connection budget.** PutItem p50 at 1,000/s goes from 4.92
+  to 18.05 ms.
+- **D0 point-operation knees are driver bound**, so the benchmarks do not show the backend's ceiling.
+- **Single primary only** in these benchmarks.
+
+## Alternative design: Valkey Functions
+
+This design keeps managed Valkey in reach. In the 2026-11-20 benchmark run it beat the module on GetItem (60000
+against 48000) and tied on mixed-rw and gsi/query (Appendix A, "Against the Functions design"). It costs a second
+round trip on conditional writes and transactions, and was far behind on pk-range and on hot-key transactions
+under `always`. It has no vector search, so it refuses vector indexes and `SearchVectors`.
 
 ### Scope
 
@@ -81,7 +148,6 @@ This RFC proposes:
   per the existing build-time check.
 - Implementations of all traits required for a `StorageEngine` and `CatalogStore`, following RFC-0002 and
   meeting the invariants in RFC-0003.
-- Runtime detection of the Valkey Search module, with vector search enabled only when it is present.
 - A benchmark harness and methodology (see Benchmarking).
 
 This RFC does not propose:
@@ -93,6 +159,7 @@ This RFC does not propose:
   semantics. Compatibility with other servers may happen but is neither tested nor promised.
 - Changes to the wire protocol, `crates/engine/`, `crates/server/`, `crates/auth/` or `crates/core/`.
 - Changing the default backend.
+- Vector indexes through the Valkey Search module.
 
 ### Repository structure and plugin registration
 
@@ -103,24 +170,51 @@ thin `main` calls `set_backend(extenddb_storage_valkey::backend())`. The descrip
 config deserializer, operations engine, settings store, management store, diagnostics store, server components
 factory and catalog migrations, as for the other backends.
 
-The Search module is **not** a build-time feature. The module is a property of the server the operator runs, so
-the backend probes it once at startup (`MODULE LIST`, then `FT._LIST`), the way the PostgreSQL backend probes
-pgvector. There is nothing to link, and one binary serves both modes.
-
 ### Client library
 
 The backend needs async, pipelined Valkey access with `FCALL` support, TLS and authentication (ACL user and
-password). Two candidates:
+password).
 
-| Candidate | For | Against |
+Prefer `valkey-glide` once its Rust client reaches general availability (GA). It is the Valkey project's own
+client, with built-in reconnect
+([`rust/src/config/common.rs:421`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/src/config/common.rs#L421))
+and AZ-aware routing
+([`rust/src/config/common.rs:119`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/src/config/common.rs#L119)).
+Until GA, use the `redis` crate with our own failover policy.
+
+| Property | `valkey-glide` | `redis` crate |
 |---|---|---|
-| `redis` crate (redis-rs), multiplexed connections | Mature, tokio-native, small dependency set, generic `cmd()` for `FCALL`, `FUNCTION LOAD` | Not Valkey-specific; need our own reconnect and failover policy |
-| `valkey-glide` (Rust core) | Official Valkey client, built-in reconnect, AZ-aware routing, Apache-2.0 | Larger dependency tree (protobuf, native core), more license review |
+| Role | Preferred after GA | Interim |
+| Latest stable version | [0.10.0](https://crates.io/crates/valkey-glide) | [1.8.6](https://crates.io/crates/redis) |
+| Rust release stage | Preview | Mature |
+| Maintainer | [Valkey project](https://github.com/valkey-io/valkey-glide) | [redis-rs project](https://github.com/redis-rs/redis-rs) |
+| Crate license | Apache-2.0 | BSD-3-Clause |
 
-Default: `redis` crate with a small fixed pool (default 8) of multiplexed connections, round-robin. Pool size
-and multiplexed-versus-dedicated connections are benchmark parameters (Phase 0), because head-of-line effects
-on a single multiplexed connection can cost more tail latency than the extra connections cost in CPU.
-The licenses of the chosen crate and its transitive dependencies must pass `devtools/check-licenses`.
+The Rust preview has shipped ([#6519](https://github.com/valkey-io/valkey-glide/issues/6519), closed). GA is
+tracked in [#6915](https://github.com/valkey-io/valkey-glide/issues/6915), open with no milestone on 2026-12-31.
+It lists gaps found porting redis-rs code, such as sealed dispatch traits and no `transaction()` helper.
+`valkey-glide`'s engine, `glide-core-engine`, is a fork of redis-rs under BSD-3-Clause
+([`rust/Cargo.toml:36`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/Cargo.toml#L36),
+[`glide-core/redis-rs/redis/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/glide-core/redis-rs/redis/Cargo.toml)).
+The Rust crate does not turn on glide-core's optional protobuf feature
+([`rust/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/Cargo.toml),
+[`glide-core/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/glide-core/Cargo.toml)).
+Both crates send any command, `FCALL` included, through `cmd()`
+([`rust/src/cmd.rs:22`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/src/cmd.rs#L22),
+[`crates/storage-valkey/src/client.rs:12-13`](https://github.com/madolson/valkey-extenddb-module/blob/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5/crates/storage-valkey/src/client.rs#L12-L13)).
+Switch when #6915 closes, E2 shows no regression against the `redis` crate, and the license check passes.
+
+The evaluation behind Appendix A uses the `redis` crate 1.8
+([`crates/storage-valkey/src/client.rs:6`](https://github.com/madolson/valkey-extenddb-module/blob/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5/crates/storage-valkey/src/client.rs#L6)).
+It rejected `valkey-glide` because its Rust core was not on crates.io
+([`crates/storage-valkey/src/client.rs:17`](https://github.com/madolson/valkey-extenddb-module/blob/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5/crates/storage-valkey/src/client.rs#L17)).
+`valkey-glide` has been on crates.io since 2026-10-06.
+
+Until the switch, the backend uses the `redis` crate with a small fixed pool (default 8) of multiplexed
+connections, round-robin. Pool size and multiplexed-versus-dedicated connections are benchmark parameters (Phase
+0), because head-of-line effects on a single multiplexed connection can cost more tail latency than the extra
+connections cost in CPU. The licenses of the chosen crate and its transitive dependencies must pass
+`devtools/check-licenses`.
 
 ### Conceptual model
 
@@ -155,7 +249,6 @@ execution model (one tenant's slow Function delays every other).
 | `{p}:ss:{shard_id}` | STREAM | Stream records of one shard |
 | `{p}:idem:{acct}:{token}` | STRING | Idempotency token and request fingerprint, with a 540 s expiry |
 | `{p}:cat:...` | HASH, SET, ZSET | Catalog: accounts, tables, indexes, IAM entities, access keys, policies, settings, backups, schema version |
-| `{p}:vi:{tid}:{iid}` | FT index over HASH | Vector indexes (Search mode only) |
 
 `tid` and `iid` are the table's and index's unique ids, not their names, so a deleted and re-created table of
 the same name inherits nothing (RFC-0003 8.2).
@@ -264,14 +357,14 @@ condition failure is detected in Rust from the snapshot and returns `Transaction
 
 `txn_write` with 100 operations holds the server for the duration of the call. The cost is bounded by
 DynamoDB's limits (100 operations, 4 MB), and Phase 0 measures its effect on the latency of other clients
-(Open question 5).
+(Open question 4).
 
 Idempotency tokens (`ClientRequestToken`) are checked and set inside the same Function with `SET NX` semantics
 and a 540 s expiry, so concurrent duplicates execute exactly once (RFC-0003 3.3).
 
 ### Secondary indexes
 
-Both modes maintain LSIs and GSIs the same way, as sorted sets updated in the base write's Function:
+LSIs and GSIs are sorted sets updated in the base write's Function:
 
 - Sparse: the Rust side computes index entries only for items that have the index key attributes. An
   attribute of the wrong type is rejected before the write (RFC-0003 2.3).
@@ -385,74 +478,6 @@ supertrait. Valkey has no multi-version snapshot read across keys, so:
   This makes `SnapshotEngine` conformant and lets the engine-owned backup path stream to a backup store
   instead of holding backups in memory.
 
-### Valkey Search mode
-
-#### What Search adds
-
-Valkey Search indexes `HASH` or JSON keys by prefix and supports vector (`HNSW` and `FLAT`), tag, numeric and, from
-1.2, full-text fields, queried with `FT.SEARCH` (`PARAMS`, `LIMIT`, `SORTBY`, `INKEYS`, `RETURN`).
-
-Items are already stored as hashes, so no data model change is needed: in Search mode the write Function also
-writes the vector attribute to a sibling field (`vec:{iid}`, FLOAT32 little-endian) and the optional partition
-scope to a TAG field.
-
-#### Vector search (the committed use)
-
-- `CreateTable` and `UpdateTable` with vector indexes create one `FT.CREATE` per vector index over the table's
-  item prefix, with `DIM`, `DISTANCE_METRIC` mapped from `COSINE`, `EUCLIDEAN` (`L2`) and `DOT_PRODUCT` (`IP`),
-  `TYPE FLOAT32`.
-- `SearchVectors` is `FT.SEARCH` with a `KNN` clause. A search supplies an equality on the index's `HASH`
-  element (ADR-0004), mapped to a tag pre-filter, `@pk:{value}=>[KNN k @vec $q]`.
-- **Exactness.** ADR-0004 chose an exact scan so results are deterministic. The default is `FLAT`, which is
-  exact. `HNSW` is approximate, so it is an opt-in per-index extension, documented as such, which RFC-0002 allows
-  for backend-specific extensions that do not change standard semantics. Whether `HNSW` is selectable through
-  existing DynamoDB request shapes is Open question 6.
-- **Visibility.** Whether an `FT.SEARCH` immediately after a write sees that write must be verified
-  (Open question 4). If not, `SearchVectors` is documented as eventually consistent, or the write Function
-  waits on the module's ingestion.
-- Without the module, the backend returns `None` from `as_vector_search`. The engine then refuses
-  `CreateTable` and `UpdateTable` with vector indexes and `SearchVectors` using the existing strings
-  (`Vector indexes are not supported by this storage backend`, `SearchVectors is not supported by this storage
-  backend`), which keeps the grep contract in `AGENTS.md`.
-
-Search indexes live in memory and are rebuilt after a restart, so vector index availability lags startup.
-`DescribeTable` reports such an index as not yet `ACTIVE` until the rebuild completes.
-
-#### Search-backed secondary indexes (experiment, not a commitment)
-
-An alternative to sorted-set GSIs: declare `TAG` and `NUMERIC` fields on the hash and query with
-`FT.SEARCH ... SORTBY ... LIMIT`. This removes index-entry maintenance from the write Function. The costs are
-likely to outweigh that:
-
-- Valkey Search `NUMERIC` fields are believed to be double precision, which cannot hold DynamoDB's 38-digit numbers
-  and would violate RFC-0003 1.3. This needs verification.
-- A search query costs more than `ZRANGEBYLEX` and returns through a different execution path, which works
-  against the latency goal.
-- Byte-order sorting of string and binary sort keys through `SORTBY` must match DynamoDB's order (RFC-0003 7.4).
-- It adds index memory and a module dependency for a feature core mode already serves.
-
-The experiment (E1 below) measures it. It is adopted only if it beats sorted-set GSIs on write latency without
-losing correctness. Otherwise Search mode stays vector-only.
-
-#### What Search does not change
-
-`FilterExpression`, key-condition evaluation, `Scan` ordering and parallel-scan semantics stay in the engine and
-the sorted-set paths. Pushing filter expressions into `FT.SEARCH` would create a second implementation of the
-evaluator that must match `extenddb_core` for every input (RFC-0003 6.1), and the engine applies filters after
-`Limit` by contract (7.1). It is out of scope.
-
-### Mode comparison
-
-| Capability | Core mode | Search mode |
-|---|---|---|
-| Item CRUD, conditions, transactions, batch | Yes | Yes |
-| Query and Scan, base table and indexes (LSI, GSI) | Yes (sorted sets) | Yes (sorted sets); search-backed GSIs only if E1 passes |
-| Streams, TTL, tags, IAM, backups | Yes | Yes |
-| Vector indexes and `SearchVectors` | Refused | Yes (`FLAT` exact; `HNSW` opt-in) |
-| Extra server requirement | Valkey with Functions | Valkey with the valkey-search module |
-| Extra memory | None | Index memory per vector index |
-| Sub-ms point-operation target | Primary target | Same, plus write overhead on tables with vector indexes |
-
 ### Configuration
 
 ```toml
@@ -464,19 +489,16 @@ url = "rediss://127.0.0.1:6379"   # TLS strongly recommended off-loopback
 key_prefix = "xdb"
 pool_size = 8
 durability = "latency"            # "latency" | "durable" | "ephemeral"
-search = "auto"                   # "off" | "auto" | "required"
 read_from_replicas = false        # eventually consistent reads only
 ```
 
-`search = "required"` fails startup if the module is missing, `auto` probes and degrades to core mode, `off` ignores
-the module. Connection strings and passwords are redacted in logs through the operations engine, as for the
+Connection strings and passwords are redacted in logs through the operations engine, as for the
 other backends.
 
 ### Operational requirements
 
 - **Valkey version.** Minimum 8.0; 9.x recommended. Functions require 7.0 or later. The tested matrix is fixed in
-  Phase 0 (Valkey 8.x and 9.x, with and without the module). Valkey Search from the version that supports
-  the features used.
+  Phase 0 (Valkey 8.x and 9.x).
 - **Memory.** The whole dataset, the indexes and replication buffers must fit in RAM. Per-item overhead is the
   hash, one `sk` zset entry, one registry entry, and one entry per secondary index, plus the optional TTL entry.
   Phase 0 measures bytes per item against the other backends' on-disk size.
@@ -516,7 +538,7 @@ implemented fully or returns `Unsupported`, never half-implemented.
 - The dataset must fit in memory, and a full instance refuses writes.
 - Phase 1 backups are not point-in-time. `RestoreTableToPointInTime` is not supported until a change log exists.
 - GSIs are strongly consistent, as on MongoDB and SQLite.
-- `SearchVectors` on `HNSW` is approximate, and on `FLAT` is exact. Core mode has no vector search.
+- There is no vector search. Vector indexes and `SearchVectors` are refused.
 - Long `Scan` or `Query` pages and 100-operation transactions briefly occupy the server thread. A latency-sensitive
   workload should not share an instance with long batch jobs.
 
@@ -539,12 +561,10 @@ built first.
 
 ### Questions the benchmark must answer
 
-1. Does Valkey (core mode) reach the sub-ms targets at L1 and L2, and with what headroom?
+1. Does Valkey reach the sub-ms targets at L1 and L2, and with what headroom?
 2. How much faster is it than each existing backend for each operation, at equal durability class?
-3. What does Search mode cost: write overhead with vector indexes, vector query latency and recall for `FLAT`
-   and `HNSW`?
-4. Where does it fall over: memory per item, hot-key contention, large transactions, scan pages, restart time?
-5. Does latency stay flat as data grows (1M, 10M, 100M items)?
+3. Where does it fall over: memory per item, hot-key contention, large transactions, scan pages, restart time?
+4. Does latency stay flat as data grows (1M, 10M, 100M items)?
 
 ### Layers
 
@@ -592,7 +612,6 @@ about 300 µs, leaving about 450 µs for scheduling jitter and tail.
 | W11 | `Scan` pages and parallel scan | 1, 4 and 16 segments |
 | W12 | Streams: write with capture, then `GetRecords` | Consumer lag and write overhead |
 | W13 | TTL: sustained expiry rate | Worker throughput and stream `REMOVE` records |
-| W14 | `SearchVectors` | 128 and 768 dimensions; 100K and 1M vectors; `FLAT` and `HNSW`; recall@10 against exact |
 | W15 | Mixed production-like | 80/15/5 get/update/query, Zipfian, with a GSI and streams on |
 
 Dataset sizes 1M, 10M and 100M items where memory allows (the 100M run applies to the disk-based backends and Valkey
@@ -601,7 +620,7 @@ warm-up.
 
 ### Comparison matrix and fairness
 
-Backends under test: Valkey core, Valkey search, PostgreSQL 16, SQLite (file, WAL), SQLite in memory
+Backends under test: Valkey, PostgreSQL 16, SQLite (file, WAL), SQLite in memory
 (`sqlite-memory`, the true lower bound for an in-process store), MongoDB 7 (replica set), Cassandra 4.1
 (single node). Optionally Amazon DynamoDB and DynamoDB Local as an external reference, clearly labelled as
 different systems.
@@ -626,14 +645,13 @@ recorded in the report.
   backends' store size, as a cost ratio.
 - **Crash recovery.** `kill -9` during W2 at D0 and D1: count acknowledged-but-lost writes per backend. This
   is the measured version of the durability table.
-- **Restart time** to serve (AOF replay or RDB load, plus Search index rebuild) at 1M, 10M, 100M items.
+- **Restart time** to serve (AOF replay or RDB load) at 1M, 10M, 100M items.
 - **Replication lag** and failover time with one replica.
 - **Server-thread interference.** p99 of W1 while a 100-operation `TransactWriteItems` loop and a 1 MB scan
   loop run on the same instance.
-- **Experiment E1.** Sorted-set GSIs versus search-backed GSIs on W8: write latency, query latency, memory,
-  correctness against RFC-0003 section 2 (including 38-digit numeric keys).
 - **Experiment E2.** Pool shape: one multiplexed connection versus N, versus dedicated connections per in-flight
-  request; and `redis` crate versus `valkey-glide`.
+  request. Once `valkey-glide` reaches GA, compare `valkey-glide` with the `redis` crate before switching
+  ("Client library").
 - **Experiment E3.** Item blob format: DynamoDB JSON versus a compact binary form, effect on L0 latency and bytes.
 
 ### Reporting and gates
@@ -650,10 +668,9 @@ Gates (proposed, ratified after Phase 0 from measured data):
 | Gate | Condition |
 |---|---|
 | G1 Latency target | L1 p99 under 1 ms for W1, W2 and W4 at 1 KB and at most 50% of saturation, on the reference host |
-| G2 Justification | Valkey core beats the best of PostgreSQL, SQLite-file and MongoDB on p50 and p99 for W1, W2 and W4 by a margin set in Phase 0 (a 3x p99 improvement is the starting proposal), at equal durability class. If it does not, the backend is not carried |
+| G2 Justification | Valkey beats the best of PostgreSQL, SQLite-file and MongoDB on p50 and p99 for W1, W2 and W4 by a margin set in Phase 0 (a 3x p99 improvement is the starting proposal), at equal durability class. If it does not, the backend is not carried |
 | G3 Correctness under load | The RFC-0003 stress scenarios pass during the runs (hot-key counter exact, no 500s, no cross-tenant stream leakage) |
-| G4 Recall | W14 `FLAT` recall@10 is 1.0; `HNSW` recall is reported with its parameters |
-| G5 No regression of others | Adding the crate does not change other backends' build or test results (RFC-0002 architectural discipline) |
+| G4 No regression of others | Adding the crate does not change other backends' build or test results (RFC-0002 architectural discipline) |
 
 ## Testing
 
@@ -666,10 +683,8 @@ Gates (proposed, ratified after Phase 0 from measured data):
 - **Conformance.** The existing dual-target Rust suite (`tests/rust/`) and the Python pytest suite run unchanged
   against a Valkey-backed server, through a new `devtools/run-valkey-tests` modelled on `devtools/run-mongodb-tests`
   and `devtools/run-tests --backend valkey`. The RFC-0003 stress scenarios are included.
-- **CI.** A `.github/workflows/integration-valkey.yml` workflow with a matrix: Valkey 8.x and 9.x, core mode
-  and Search mode (a Valkey image bundling the module, or a built module). Jobs are `valkey-integration` and
-  `valkey-search-integration`, the latter running the vector tests, and both required before the backend can
-  leave Experimental.
+- **CI.** A `.github/workflows/integration-valkey.yml` workflow with a matrix: Valkey 8.x and 9.x. The
+  `valkey-integration` job is required before the backend can leave Experimental.
 - **Crash and recovery tests.** Kill and restart Valkey with AOF and with RDB, and confirm the catalog and
   tables survive, and that startup refuses unsafe settings (`maxmemory-policy allkeys-lru`, no persistence).
 - Helper scripts follow the existing `devtools/check-*-catalog-lock` and `check-*-older-binary` conventions.
@@ -679,10 +694,9 @@ Gates (proposed, ratified after Phase 0 from measured data):
 | Phase | Content | Exit criteria |
 |---|---|---|
 | 0. Spike and gate | Minimal `get_item`, `put_item` (with one GSI, stream append and TTL entry) in a throwaway crate; the L0 harness; floor and comparison against SQLite-memory, SQLite-file and PostgreSQL at W1, W2, W4 | G1 and G2 evidence on the reference host. A decision to proceed, to proceed with revised targets, or to stop |
-| 1. Core backend | Crate skeleton and registration; catalog and IAM stores; `TableEngine`, `DataEngine`, `MetadataEngine`; Functions and loader; tests and CI in core mode; experimental tier | Full conformance in core mode except snapshots; `devtools/run-valkey-tests` and the CI job green |
+| 1. Core backend | Crate skeleton and registration; catalog and IAM stores; `TableEngine`, `DataEngine`, `MetadataEngine`; Functions and loader; tests and CI; experimental tier | Full conformance except snapshots; `devtools/run-valkey-tests` and the CI job green |
 | 2. Streams, TTL, batch | Streams and shards, TTL worker, backfill workers, transactions, idempotency; E2 and E3 | All RFC-0003 stress scenarios pass |
-| 3. Search mode | Probe, vector indexes, `SearchVectors`, vector tests; E1; optional snapshot undo log | G4; E1 decision recorded |
-| 4. Benchmark record and hardening | Full benchmark suite, crash tests, restart tests; documentation (setup guide, `differences-from-dynamodb.md`, troubleshooting); tier proposal | Maintainers agree that CI has been reliably green and the limits fit the proposed tier |
+| 3. Benchmark record and hardening | Optional snapshot undo log; full benchmark suite, crash tests, restart tests; documentation (setup guide, `differences-from-dynamodb.md`, troubleshooting); tier proposal | Maintainers agree that CI has been reliably green and the limits fit the proposed tier |
 
 ### Tier
 
@@ -711,9 +725,12 @@ change goes through its own RFC.
 
 Functions-based atomicity and the generic-Function rule (no DynamoDB semantics in Lua); memcomparable sort-key
 encoding; registry buckets and parallel-scan segment function; stream storage on Valkey Streams; durability
-profiles and startup refusals; Search mode scope.
+profiles and startup refusals.
 
 ## Drawbacks
+
+These apply to both designs, except the Lua code base, the optimistic read round trip and the weak Phase 1
+backups, which are the Functions design's. Module-native's own cons are in its "Pros and Cons".
 
 - **Durability is the operator's job.** The default profile can lose about a second of acknowledged writes, and the
   catalog shares that exposure. A new user can build an unsafe setup, so the startup checks are essential and still do
@@ -728,7 +745,7 @@ profiles and startup refusals; Search mode scope.
 - **Optimistic reads add a round trip** for conditional writes and `UpdateItem`. Without a server-side
   expression evaluator, which this RFC rejects as a duplicate of `extenddb_core`, two round trips is the floor.
 - **Phase 1 backups are weak** (non-PIT) until the undo-log snapshot lands.
-- **Another backend to maintain**, with its own CI matrix (versions times Search on/off), in a project that already carries four.
+- **Another backend to maintain**, with its own CI matrix (Valkey versions), in a project that already carries four.
 
 ## Alternatives
 
@@ -753,33 +770,34 @@ profiles and startup refusals; Search mode scope.
   `sqlite-memory` already represents in the benchmark.
 - **Streams on sorted sets** with a time-index zset for retention. Works, but Valkey Streams already provide
   ordered ids and `MINID` trimming.
-- **Search-backed secondary indexes as the default.** Rejected pending E1, for the precision and latency reasons given above.
+- **Valkey Functions instead of a module.** The full alternative design; see "Alternative design: Valkey
+  Functions". It keeps the managed-service path, at the cost of a second round trip on conditional writes and
+  transactions and the measured gaps in "Pros and Cons".
 
 ## Unresolved questions
 
-1. **Reference hardware and version matrix.** Which host defines "sub-millisecond"? Which Valkey and
-   valkey-search versions are in the CI matrix?
-2. **Client library.** `redis` crate or `valkey-glide`, decided by E2 and license review.
+1. **Reference hardware and version matrix.** Which host defines "sub-millisecond"? Which Valkey
+   versions are in the CI matrix?
+2. **Client library.** `valkey-glide` once its Rust client reaches GA, the `redis` crate until then. What counts
+   as ready? This RFC proposes [#6915](https://github.com/valkey-io/valkey-glide/issues/6915) closed, an E2 run
+   with no regression, and a license review.
 3. **Item blob format.** DynamoDB JSON or a compact binary encoding (E3), and the migration implications if
    it changes after release.
-4. **Search visibility.** Is an `FT.SEARCH` after a write guaranteed to see it, on a single node? If not, how does
-   `SearchVectors` meet read-your-writes expectations?
-5. **Server-thread interference.** What size caps on transactions, scan pages and batches keep other clients'
+4. **Server-thread interference.** What size caps on transactions, scan pages and batches keep other clients'
    p99 under target, and should they be configurable?
-6. **`HNSW` exposure.** Can `HNSW` be selected through existing request shapes, or only by a backend setting? A
-   setting that changes results is an extension under RFC-0002 and must not alter standard behavior.
-7. **Snapshot design.** Is the copy-on-write undo log worth its write-path check, or is Unsupported plus RDB
+5. **Snapshot design.** Is the copy-on-write undo log worth its write-path check, or is Unsupported plus RDB
    backup acceptable for Beta?
-8. **Durability default.** Is `latency` the right default, given the catalog shares it? An alternative is
+6. **Durability default.** Is `latency` the right default, given the catalog shares it? An alternative is
    `durable` for the catalog keys only (a `WAIT` on catalog writes) and `latency` for data.
-9. **Managed Valkey.** ElastiCache and MemoryDB restrict some commands and module sets. Does the Functions
+7. **Managed Valkey.** ElastiCache and MemoryDB restrict some commands and module sets. Does the Functions
    library load and run unchanged, and which profile does each support?
-10. **Gate values.** Is a 3x p99 improvement over the best existing backend the right G2 margin, and what
-    happens if the result is only sub-millisecond at D0?
+8. **Gate values.** Is a 3x p99 improvement over the best existing backend the right G2 margin, and what
+   happens if the result is only sub-millisecond at D0?
+9. **The Functions alternative.** This RFC prefers module-native. Should the Functions design also be carried
+   for managed Valkey, and if so, after module-native or alongside it?
 
 The specific feedback requested from reviewers: the Functions-with-optimistic-reads design (one versus two round trips),
-the durability profiles and startup refusals, the scope of Search mode (vector-only versus search-backed
-indexes), and whether the benchmark gates are the right bar for carrying the backend.
+the durability profiles and startup refusals, and whether the benchmark gates are the right bar for carrying the backend.
 
 ## Prior art
 
@@ -810,3 +828,246 @@ See [LICENSE](../../LICENSE) for the full text.
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
 "DynamoDB" is a trademark of Amazon.com, Inc. or its affiliates.
+
+## Appendix A: module-native evidence
+
+### Design details
+
+The catalog needs no DynamoDB semantics, only "check these, then write these, atomically". One generic command,
+`DDB.CX`, runs a list of read-only preconditions, each compared with an expected reply, and only if all pass, a
+list of writes. Every `CatalogStore` trait is built on it. Cascading deletes remove children in bounded batches,
+then delete the owner with a command that requires its child indexes to be empty.
+
+Long jobs run as bounded steps of one command each: GSI backfill 256 items, `DeleteTable` 512, snapshot reads
+256 partitions or 4 MiB, restore loads 250 items or 1 MiB, Query and Scan pages 10,000 items or 8 MiB.
+
+The backend crate is `crates/storage-valkey` (`extenddb-storage-valkey`), as in this RFC. Outside its own wire
+crate it depends on `extenddb-storage`, `extenddb-core`, `extenddb-auth` and `extenddb-cache`, and on no other
+backend (RFC-0002 "Architectural discipline"; `criterion1/cargo-tree.txt`).
+
+| Key pattern | Contents |
+|---|---|
+| `xv:p:{<table_id>:<hash>}:<pk>` | One partition, a module type: an ordered map from encoded sort key to stored item, plus one map per LSI |
+| `xv:p:{<table_id>.<index_id>:<hash>}:<ipk>` | One GSI partition, same type |
+| `xv:d:{<table_id>}` | Scan directory, a sorted set in hash order, so parallel scan segments are hash ranges |
+| `xv:e:{<table_id>}` | TTL expiry index, a sorted set kept by the write command |
+| `xv:s:{<shard_id>}` | Stream shard log |
+| `xv:c:{c}:...` | Catalog. Every catalog key shares the hash tag `{c}`, so a catalog write touches one slot |
+
+A stored item is a format byte and a binary encoding, zstd compressed above 256 B when that saves an eighth. The
+module stores and returns the compressed bytes and the client decompresses them, so a read costs Valkey no extra
+CPU.
+
+### Compared with the Functions design
+
+| | Functions design | Module-native |
+|---|---|---|
+| Code in the server | Generic Lua Functions with no DynamoDB semantics | A Rust module running `extenddb_core`, the evaluator every backend uses |
+| Round trips, conditional writes and `UpdateItem` | 2 (1 for the key-existence pushdown) | 1 |
+| Where the condition is evaluated | In Rust, between a read and a versioned `FCALL` | In the module |
+| Contention | Striped lock and retry | No version check or retry |
+| Round trips, `TransactWriteItems` | 2 | 1 |
+| Idempotency token check | Inside the write `FCALL` | In the same command |
+| Item storage | Hash | Partition module type |
+| Item encoding | DynamoDB JSON blob | Binary, compressed above 256 B |
+| Catalog | Hashes and sets under `{p}:cat:` | `DDB.CX` conditional multi-key writes, with a durability barrier per write (`catalog_sync`) |
+| Snapshots | `Unsupported` until an optional undo log in Phase 3 | Built as per-item copy-on-write snapshot sessions |
+| Vector search | None | Exact scan in the module (ADR-0004), serving `SearchVectors` |
+| Managed services | Depends on each provider's command list (Unresolved question 7) | None, since ElastiCache and MemoryDB cannot load custom modules |
+| Upgrade | `FUNCTION LOAD REPLACE` before serving | Module and binary from one commit |
+| Mixed versions | Not stated | Module N is to accept wire versions N-1 and N (analyzed, not tested) |
+| Slow server-side code | Stalls the server | Stalls the server |
+| Panic in module code | Not applicable | Caught and answered as an error |
+| Abort in module code | Not applicable | Kills the server |
+
+### Benchmark setup
+
+The equal-durability benchmarks ran serially on one host on 2026-11-26 (UTC). The server under test (ExtendDB
+plus its database) ran on CPUs 16-23 and the benchmark driver (`xvbench`) on CPUs 24-31, over loopback.
+PostgreSQL 16.10 and SQLite ran behind ExtendDB `5252eda`. module-native ran at `e128e79` for the D0 benchmarks,
+L2 latency and conformance, and at `dabe60e` for the D1 benchmarks. Valkey was `6c11c7f` (unstable) with AOF
+on. kv workloads use 100,000 items of 1 KB.
+
+The knee is the highest rate step that passed: p99 at most 100 ms, p50 at most 20 ms, error ratio at most 0.5%,
+and at least 95% of the offered rate delivered (scan/full: p99 2 s, p50 1 s). `>=` means no step failed, so the
+knee is a lower bound. p50 and p99 are at the "Rate" column, a fixed rate shared by every backend. The driver
+adds up to about 1 ms of delay at p50 (`docs/recommendation.md:541`), so its p50s are not L2 latencies. The
+"L2 latency" table is. For scan/full, one op is one full scan.
+
+- **D0:** Valkey `appendfsync everysec`, PostgreSQL `synchronous_commit=off`, SQLite WAL with
+  `synchronous=NORMAL` (hard-coded in ExtendDB), as in Benchmarking ("Comparison matrix and fairness").
+- **D1:** Valkey `appendfsync always`, PostgreSQL `synchronous_commit=on`, as in the same section. Both
+  acknowledge after a local fsync, with no replica. This RFC's D1 adds `WAIT 1` for Valkey. That variant ran separately ("D1 with a replica").
+  SQLite has no D1 run because its synchronous mode is fixed.
+
+The settings each run used are recorded in its `meta.json`.
+
+### D0
+
+Source: `bench/d0-table.md`, built from `bench/d0/{postgres,sqlite}/` and `bench/d0-native/module-native/`.
+
+| Workload | Rate ops/s | PostgreSQL knee ops/s | PostgreSQL p50 ms | PostgreSQL p99 ms | SQLite knee ops/s | SQLite p50 ms | SQLite p99 ms | module-native knee ops/s | module-native p50 ms | module-native p99 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cond/put-contention | 1500 | 3750 | 1.78 | 2.95 | 4125 | 1.51 | 8.16 | 48000 | 1.25 | 2.5 |
+| gsi/query | 100 | 400 | 16.58 | 18.16 | >= 800 | 15.88 | 20.19 | >= 6400 | 2.53 | 3.74 |
+| kv/getitem-1kb | 4000 | 16000 | 1.39 | 2.33 | >= 32000 | 1.24 | 2.62 | 56000 | 1.28 | 2.76 |
+| kv/mixed-rw | 4000 | 6000 | 1.61 | 42.91 | 11000 | 1.57 | 3.32 | 48000 | 1.29 | 2.48 |
+| kv/putitem-1kb | 1750 | 7000 | 1.7 | 5.12 | 3937.5 | 1.77 | 38.82 | 42000 | 1.26 | 2.54 |
+| kv/updateitem-1kb | 1062.5 | 2921.88 | 1.82 | 3.07 | 3187.5 | 1.5 | 37.5 | 34000 | 1.27 | 2.52 |
+| query/pk-range | 400 | 1100 | 3.45 | 5.22 | 1600 | 3.28 | 4.99 | 4800 | 3.15 | 4.41 |
+| scan/full | 2.38 | 9.5 | 304.64 | 319.49 | 8.31 | 352.51 | 380.93 | 23.75 | 216.83 | 227.33 |
+| txn/twi-hotset | 300 | 900 | 4.24 | 6.83 | 675 | 2.24 | 17.55 | >= 19200 | 1.46 | 2.71 |
+
+module-native's knee is above PostgreSQL's on every workload. Against SQLite it cannot be ranked on getitem and
+gsi/query, where SQLite never failed. What bounded the knees (`bench/d0-bounds.txt`, the lowest failing step):
+module-native's putitem, getitem, mixed-rw and put-contention failed with the driver at 6.4 to 7.3 of its 8 cores
+and 69.8 to 89.6 ms of send lag, so those four are lower bounds on the backend. Its updateitem failed with the
+server at 7.2 cores, pk-range at 6.7 and scan/full at 7.0. PostgreSQL failed with its driver under 5 cores on
+every workload.
+
+### D1
+
+Source: `bench/d1-table.md`, built from `bench/d1/postgres/` and `bench/d1-native/module-native/`.
+
+| Workload | Rate ops/s | PostgreSQL knee ops/s | PostgreSQL p50 ms | PostgreSQL p99 ms | module-native knee ops/s | module-native p50 ms | module-native p99 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| cond/put-contention | 1500 | 6000 | 1.95 | 4.39 | 36000 | 2.63 | 7.96 |
+| gsi/query | 100 | 400 | 17.68 | 20.27 | 325 | 5.02 | 7.24 |
+| kv/getitem-1kb | 4000 | 16000 | 1.41 | 3.84 | 56000 | 1.28 | 2.78 |
+| kv/mixed-rw | 4000 | 3000 | 1.52 | 115.58 | 40000 | 5.7 | 9.14 |
+| kv/putitem-1kb | 1750 | 7000 | 2.73 | 6.58 | 13125 | 6.05 | 9.07 |
+| kv/updateitem-1kb | 1062.5 | 4250 | 2.71 | 4.76 | 10625 | 5.95 | 9.61 |
+| query/pk-range | 400 | 1600 | 3.43 | 5.27 | 4800 | 3.15 | 4.43 |
+| scan/full | 2.38 | 9.5 | 310.53 | 320 | 23.75 | 220.03 | 232.58 |
+| txn/twi-hotset | 300 | 900 | 5.52 | 885.25 | 4800 | 4.59 | 7.27 |
+
+module-native's knee is higher on 8 of 9 workloads. The loss is gsi/query, 325 against 400: it fails at 350/s on
+p50 (35.7 ms) with the server at 0.3 cores (`bench/d1-bounds.txt:3`), so the limit is fsync latency in the
+update-then-query chain, not CPU. At the fixed rate its write p50 is above PostgreSQL's on putitem, updateitem, mixed-rw and
+put-contention (putitem 6.05 against 2.73 ms), and below it on txn/twi-hotset (4.59 against 5.52 ms).
+
+### D1 with a replica
+
+This run used `appendfsync always`, `WAIT 1` on item writes and `catalog_sync = "replica"`. It drove PutItem
+through the ExtendDB load generator, not the benchmark driver (`bench/d1-replica-spot/summary.txt`). With the
+default 4 connections every request failed. `WAIT` holds its connection until a replica acknowledges, and the
+backend multiplexes requests over those connections. The replica run used 64 connections. The no-replica run is
+the same load generator without a replica. Where the replica run fell short of the offered rate, the table gives
+the rate it delivered instead of its latency.
+
+| Offered PutItem/s | No replica p50 ms | No replica p99 ms | Replica p50 ms | Replica p99 ms | Replica delivered PutItem/s |
+|---|---|---|---|---|---|
+| 1000 | 4.92 | 7.06 | 18.05 | 21.63 | |
+| 3500 | 6.46 | 9.33 | 18.89 | 25.50 | |
+| 7000 | 6.65 | 10.88 | | | 6074 |
+| 10500 | 6.68 | 11.26 | | | 6067 |
+
+### L2 latency
+
+PutItem of 1 KB at 3,500/s for 30 s, open loop, through the ExtendDB load generator over loopback HTTPS with 32
+HTTP/2 connections. Source: `bench/spot/<class>/<backend>/loadgen/summary.md`, "Latency" table.
+
+| Class | Backend | p50 µs | p99 µs |
+|---|---|---|---|
+| D0 | module-native | 373 | 1627 |
+| D0 | PostgreSQL | 624 | 801 |
+| D0 | SQLite | 498 | 31487 |
+| D1 | module-native | 6095 | 9983 |
+| D1 | PostgreSQL | 2131 | 12391 |
+
+### Conformance, memory, crashes and stalls
+
+Conformance ran at the same ExtendDB commit for every backend. Source: `conformance-final/summary.md` and
+`baseline-5252eda/*/summary.md`.
+
+| Suite | Backend | Pass | Fail | Skip | Error |
+| --- | --- | --- | --- | --- | --- |
+| paritysuite | PostgreSQL | 1621 | 234 | 65 |  |
+| paritysuite | SQLite | 1672 | 241 | 7 |  |
+| paritysuite | module-native | 1672 | 241 | 7 |  |
+| pytest | PostgreSQL | 6204 | 0 | 126 | 0 |
+| pytest | SQLite | 6257 | 0 | 36 | 0 |
+| pytest | module-native | 6233 | 1 | 40 | 0 |
+| comprehensive | PostgreSQL | 668 | 0 | 0 |  |
+| comprehensive | SQLite | 668 | 0 | 0 |  |
+| comprehensive | module-native | 668 | 0 | 0 |  |
+| rust-integration | PostgreSQL | 570 | 0 | 0 |  |
+| rust-integration | SQLite | 570 | 0 | 0 |  |
+| rust-integration | module-native | 570 | 0 | 0 |  |
+
+The pytest failure opens the catalog through the SQLite path setting, a harness limit
+(`docs/options/module-native.md:136`).
+
+- **Memory per 1 KB item** at 100,000 items, each run's `summary.md:9`: PostgreSQL 1215 B (database size on
+  disk), SQLite 1425 B (file plus WAL), module-native 1201 B (Valkey `used_memory`). The bench payload is random
+  alphanumeric, so compression saves only entropy coding; JSON-like items compress more.
+- **kill -9 of Valkey during writes** (process crash, page cache survives; `durability/kill9.txt`): 0
+  acknowledged increments lost of 6667 under `everysec` and of 6493 under `always`. A host crash was not tested.
+- **Long jobs on 1,000,000 items** (`stall-1m/stall.txt`), with GetItem at 1,000/s on another table: GSI
+  backfill took 208.2 s with a longest command of 7 ms; backup took 6.3 s with no latency event; `DeleteTable`
+  took 103.0 s with a longest command of 4 ms. GetItem p99 per 10 s step peaked at 6.83, 1.13 and 15.53 ms in
+  those phases. The host was not idle during this run (`docs/options/module-native.md:294`).
+
+### Durability findings
+
+- **`WAITAOF` under `everysec` is not a barrier** on Valkey `6c11c7f`. 300 catalog writes, each followed by
+  `WAITAOF 1 0`, were all acknowledged with 34 fdatasync calls (`durability/catalog-barrier.txt:2`); with a
+  one-line patch every acknowledgement waited for an fsync, at a p50 of 1002500.8 µs (line 4). Later work
+  found that patch incomplete. madolson/valkey#240 completes it, and #241 fixes a separate `WAITAOF` bug
+  (`docs/options/module-native.md:221-222`). This matters to any profile that uses `WAITAOF` as a barrier under
+  `everysec`.
+- **Async replication can resurrect a revoked credential.** After a failover to a lagging replica, a revoked
+  access key came back as `Active` (`durability/failover-everysec.txt:7`). With `catalog_sync = "replica"` the
+  revoke is acknowledged only after `WAIT 1` and a local `WAITAOF 1 0`, and otherwise fails with 503 (line 8). On
+  the patched Valkey that barrier costs a catalog write a p50 of 5595.2 µs under `always`, against 3605.8 µs
+  without it (`durability/failover-always.txt:9,13`), and 1003813.1 µs under `everysec`, where it waits for the
+  once-a-second fsync (`durability/failover-everysec.txt:13`). This is one answer to Unresolved question 6: a
+  barrier on catalog writes only.
+
+### Against the Functions design
+
+The equal-durability benchmarks did not include a Functions backend. A benchmark run of the same evaluation on
+2026-11-20, with a 16-core driver on a quiet host, ran the Functions approach (items as hashes and one Lua
+library over `FCALL`, built before this RFC, not its exact key layout) beside the module's data plane (the same
+data plane module-native keeps, with a SQLite catalog). The upper bound is the first rate that failed, shown
+where both knees are equal. Source: `results/matrix/2026-11-20-followup/SUMMARY.md`.
+
+| Workload | Durability | Functions knee ops/s | Functions upper bound ops/s | Module knee ops/s | Module upper bound ops/s |
+|---|---|---|---|---|---|
+| kv/putitem-1kb | everysec | 35000 | | 49000 | |
+| kv/getitem-1kb | everysec | 60000 | | 48000 | |
+| kv/updateitem-1kb | everysec | 29750 | | 34000 | |
+| kv/mixed-rw | everysec | 44000 | | 44000 | |
+| cond/put-contention | everysec | 42000 | | 48000 | |
+| query/pk-range | everysec | 1600 | | 3000 | |
+| gsi/query | everysec | 6400 | 12800 | 6400 | 12800 |
+| txn/twi-hotset | everysec | 4800 | | 9600 | |
+| kv/putitem-1kb | always | 10500 | | 14000 | |
+| kv/updateitem-1kb | always | 8500 | | 12750 | |
+| txn/twi-hotset | always | 487.5 | | 8400 | |
+
+The module leads on writes (putitem 49000 against 35000), pk-range (3000 against 1600) and hot-set
+transactions (9600 against 4800 under `everysec`, 8400 against 487.5 under `always`). mixed-rw and gsi/query
+tie. scan/full is left out because in that run it depended on what had run before on the instance
+(`docs/recommendation.md:139`). These knees are not comparable with the D0 and D1 tables above, which used an
+8-core driver.
+
+Functions leads only on getitem (60000 against 48000). Both stop on server CPU, nearly all of it ExtendDB's: at
+the lowest failing step Functions used 7.35 ExtendDB and 0.18 Valkey cores, the module 7.14 and 0.18. Both cost
+0.18 CPU seconds per 1,000 ops at the 50% step, not the failing one. The module's first run failed at 52000 with
+transport and overload errors.
+
+A fresh-instance recheck of the module passed 56000, one step below 60000. Knees vary by about one step between
+runs (7 to 15%), and the module's own getitem moved two steps, from 48000 to 56000. The cause of the gap was not
+measured.
+
+### Against the gates
+
+- **G1** (Benchmarking, "Reporting and gates") needs L1 latency from the server's own metrics, which these runs did not record.
+- **L2 p50 under 1 ms** holds at D0 for module-native PutItem (373 µs at 3,500/s), and for PostgreSQL and SQLite
+  at that rate too. At D1 no backend meets it. PutItem is the only operation measured this way.
+- **G2** (3x the best p99 at equal durability) is not met. At the D0 fixed rate module-native's getitem p99 is
+  above PostgreSQL's (2.76 against 2.33 ms), and at L2 its PutItem p99 is above PostgreSQL's (1627 against
+  801 µs). MongoDB was not measured.
+
+What the data does show is throughput: knees above PostgreSQL's on every D0 workload and on 8 of 9 at D1.
